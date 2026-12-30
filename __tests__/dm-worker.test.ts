@@ -2071,6 +2071,38 @@ describe("DM Worker — instant follow retry prompt", () => {
     await expect(getProcessor()(createMockPostbackJob(tap))).resolves.toBeUndefined();
     expect(mockQueueAdd).toHaveBeenCalled();
   });
+
+  it("delivers once when the person follows and taps again before the re-check", async () => {
+    const store = new Map<string, string>();
+    mockRedisSet.mockImplementation(async (k: string, v: string, ...a: unknown[]) => {
+      if (a.includes("NX") && store.has(k)) return null;
+      store.set(k, v);
+      return "OK";
+    });
+    mockRedisGet.mockImplementation(async (k: string) => store.get(k) ?? null);
+
+    await getProcessor()(createMockPostbackJob({ ...tap, mid: "tap_1" }));
+    const recheck = mockQueueAdd.mock.calls[0][1];
+
+    mockGetUserFollowStatus.mockResolvedValue(true);
+    await getProcessor()(createMockPostbackJob({ ...tap, mid: "tap_2" }));
+    const after = mockSendDirectMessage.mock.calls.length;
+    expect(after).toBe(1);
+
+    await getProcessor()(createMockPostbackJob(recheck));
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("still delivers from the re-check when nobody tapped again", async () => {
+    await getProcessor()(createMockPostbackJob({ ...tap, mid: "tap_1" }));
+    const recheck = mockQueueAdd.mock.calls[0][1];
+    // An older delivery, from before this tap, must not block it.
+    mockRedisGet.mockResolvedValue(`${Date.now() - 60_000}|old_tap`);
+    mockGetUserFollowStatus.mockResolvedValue(true);
+
+    await getProcessor()(createMockPostbackJob(recheck));
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("ambiguous Meta sends and durable comment claims", () => {
