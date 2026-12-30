@@ -1087,6 +1087,51 @@ async function sendFollowRetryPrompt({
   }
 }
 
+// Remembers when a gated link was last delivered to someone, and by which tap.
+function followDeliveredKey(automationId: string, userId: string) {
+  return `follow_link_delivered:${automationId}:${userId}`;
+}
+
+// A tap that found no follow keeps re-checking in the background. If the person
+// follows and taps again, that second tap delivers at once, and the first tap's
+// re-check would then deliver the same link a second time. True when another
+// tap has delivered since this one was made. Fails open: a duplicate is better
+// than a follower who gets nothing.
+async function deliveredSinceTap(
+  automationId: string,
+  userId: string,
+  operationId: string,
+  tappedAt: number
+): Promise<boolean> {
+  try {
+    const value = await getRedisConnection().get(
+      followDeliveredKey(automationId, userId)
+    );
+    if (!value) return false;
+    const [at, by] = value.split("|");
+    return by !== operationId && Number(at) >= tappedAt;
+  } catch {
+    return false;
+  }
+}
+
+async function markFollowDelivered(
+  automationId: string,
+  userId: string,
+  operationId: string
+): Promise<void> {
+  try {
+    await getRedisConnection().set(
+      followDeliveredKey(automationId, userId),
+      `${Date.now()}|${operationId}`,
+      "PX",
+      FOLLOW_RECHECK_TOTAL_MS + 5 * 60_000
+    );
+  } catch {
+    // Only the duplicate guard is lost.
+  }
+}
+
 async function wasFollowRetryPrompted(
   automationId: string,
   userId: string
@@ -1189,6 +1234,15 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   // be bypassable by just reading the DM and waiting. On a tap, following or
   // unverifiable (null) falls through and delivers the link — fail-open so a
   // real follower is never trapped.
+  const tappedAt = job.data.followTappedAt;
+  if (
+    isFollowCheck &&
+    tappedAt !== undefined &&
+    (await deliveredSinceTap(automation.id, userId, operationId, tappedAt))
+  ) {
+    return;
+  }
+
   if ((isFollowCheck || fallback) && automation.requireFollow) {
     const follows = await getUserFollowStatus({
       context: accessToken,
@@ -1230,6 +1284,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
               ...job.data,
               followRecheck: true,
               followRecheckAttempt: rechecksDone + 1,
+              followTappedAt: job.data.followTappedAt ?? Date.now(),
             },
             {
               delay,
@@ -1329,6 +1384,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       update: { status: "SKIPPED_PLAN_LIMIT" },
     });
     return;
+  }
+
+  // Marked before sending, so a re-check landing mid-send stays quiet too.
+  if (isFollowCheck && automation.requireFollow) {
+    await markFollowDelivered(automation.id, userId, operationId);
   }
 
   try {

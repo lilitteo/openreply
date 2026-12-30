@@ -57,6 +57,9 @@ export interface ProcessPostbackJob {
   // How many delayed re-checks have run, counting this one. Absent on jobs
   // queued before re-checks were counted, where `followRecheck` meant one.
   followRecheckAttempt?: number;
+  // When the tap being re-checked happened (ms), so a re-check can tell that a
+  // later tap already got the link.
+  followTappedAt?: number;
 }
 
 // Scheduled after the link is delivered, to send the appreciation follow-up.
