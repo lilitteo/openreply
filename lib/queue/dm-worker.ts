@@ -1011,51 +1011,92 @@ async function sendPostbackOnce({
   }
 }
 
-// Tells someone whose "I'm following" tap is being re-checked that it is being
-// looked at, so the chat does not sit silent while Instagram catches up with
-// the follow. Opt-in through FOLLOW_RECHECK_ACK_MESSAGE, and best-effort: it
-// never holds up the re-check, which is already queued when this runs.
-async function sendFollowRecheckAck({
+// What a non-follower gets the moment they tap "I'm following". Override with
+// FOLLOW_RETRY_PROMPT_MESSAGE; {username} works as in campaign messages.
+const FOLLOW_RETRY_PROMPT_MESSAGE =
+  process.env.FOLLOW_RETRY_PROMPT_MESSAGE?.trim() ||
+  "可以到我主页点击 follow 起来哦🙌🏻\n\nFollow 了再回来按下面的按钮，你就会收到今天的 info 咯～";
+
+// A burst of taps inside this window gets one prompt, not one per tap.
+const FOLLOW_RETRY_PROMPT_THROTTLE_MS = 15_000;
+
+function followRetryPromptedKey(automationId: string, userId: string) {
+  return `follow_retry_prompted:${automationId}:${userId}`;
+}
+
+// Re-sends the follow prompt, button included, as soon as a tap finds no
+// follow, so the chat does not sit silent through the re-checks. Best-effort:
+// it never holds up the re-check, which is already queued when this runs and
+// still delivers the link by itself if the follow was just slow to register.
+async function sendFollowRetryPrompt({
   context,
   instagramAccountId,
   automationId,
   userId,
+  commenterName,
+  buttonTitle,
   operationId,
 }: {
   context: InstagramContext;
   instagramAccountId: string;
   automationId: string;
   userId: string;
-  operationId: string | null;
+  commenterName: string | null;
+  buttonTitle: string;
+  operationId: string;
 }): Promise<void> {
-  const message = process.env.FOLLOW_RECHECK_ACK_MESSAGE?.trim();
-  if (!message) return;
   try {
-    // One acknowledgement per re-check cycle: a burst of taps collapses into a
-    // single re-check (bucketed job id) and should get a single reply too.
-    const first = await getRedisConnection().set(
-      `follow_recheck_ack:${automationId}:${userId}`,
+    const redis = getRedisConnection();
+    const first = await redis.set(
+      `follow_retry_throttle:${automationId}:${userId}`,
       "1",
       "PX",
-      FOLLOW_RECHECK_TOTAL_MS,
+      FOLLOW_RETRY_PROMPT_THROTTLE_MS,
       "NX"
     );
     if (first !== "OK") return;
-    const send = () =>
-      sendDirectMessage({ context, instagramAccountId, userId, message });
     // Its own id: the tap's id is claimed later by the link or prompt that
     // the re-check sends, and claiming it here would suppress that message.
-    // Without an id the Redis NX above is the only dedupe.
-    if (operationId) {
-      await sendPostbackOnce({ operationId: `${operationId}:ack`, send });
-    } else {
-      await send();
-    }
+    await sendPostbackOnce({
+      operationId: `${operationId}:retry`,
+      send: () =>
+        sendDirectMessageWithButton({
+          context,
+          instagramAccountId,
+          userId,
+          text: renderMessageWithoutLink({
+            message: FOLLOW_RETRY_PROMPT_MESSAGE,
+            commenterName,
+          }),
+          buttonTitle,
+          payload: `followcheck:${automationId}`,
+        }),
+    });
+    // Tells the last re-check the prompt already went out.
+    await redis.set(
+      followRetryPromptedKey(automationId, userId),
+      "1",
+      "PX",
+      FOLLOW_RECHECK_TOTAL_MS + 60_000
+    );
   } catch (error) {
     console.log(
-      "[DM Worker] Failed to send follow re-check acknowledgement:",
-      formatError(error),
+      "[DM Worker] Failed to send follow retry prompt:",
+      formatError(error)
     );
+  }
+}
+
+async function wasFollowRetryPrompted(
+  automationId: string,
+  userId: string
+): Promise<boolean> {
+  try {
+    return Boolean(
+      await getRedisConnection().get(followRetryPromptedKey(automationId, userId))
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -1196,11 +1237,14 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
             }
           );
           if (rechecksDone === 0) {
-            await sendFollowRecheckAck({
+            await sendFollowRetryPrompt({
               context: accessToken,
               instagramAccountId: automation.instagramAccount.instagramId,
               automationId: automation.id,
               userId,
+              commenterName,
+              buttonTitle:
+                automation.followPromptButtonLabel || "i'm following",
               operationId,
             });
           }
@@ -1227,6 +1271,9 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
             },
           })
           .catch(() => {});
+
+        // They already got the prompt when they tapped; don't repeat it.
+        if (await wasFollowRetryPrompted(automation.id, userId)) return;
       }
 
       const promptText = renderMessageWithoutLink({
