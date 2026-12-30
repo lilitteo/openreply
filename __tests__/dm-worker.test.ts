@@ -1996,7 +1996,7 @@ describe("DM Worker — follow-gate re-check", () => {
   });
 });
 
-describe("DM Worker — follow re-check acknowledgement", () => {
+describe("DM Worker — instant follow retry prompt", () => {
   const gated = { ...mockAutomation, requireFollow: true, trackedLinks: [] };
   const tap = {
     instagramAccountId: "ig_456",
@@ -2004,29 +2004,31 @@ describe("DM Worker — follow re-check acknowledgement", () => {
     payload: "followcheck:auto_789",
   };
   const mockRedisSet = vi.fn();
+  const mockRedisGet = vi.fn();
 
   beforeEach(() => {
-    process.env.FOLLOW_RECHECK_ACK_MESSAGE = "Dame unos segundos que lo verifico";
     mockRedisSet.mockReset().mockResolvedValue("OK");
-    vi.mocked(getRedisConnection).mockReturnValue({ set: mockRedisSet } as never);
+    mockRedisGet.mockReset().mockResolvedValue(null);
+    vi.mocked(getRedisConnection).mockReturnValue({
+      set: mockRedisSet,
+      get: mockRedisGet,
+    } as never);
     mockPrisma.automation.findFirst.mockResolvedValue(gated);
     mockGetUserFollowStatus.mockResolvedValue(false);
   });
 
-  afterEach(() => {
-    delete process.env.FOLLOW_RECHECK_ACK_MESSAGE;
-  });
-
-  it("answers a not-yet-visible follow right away instead of leaving the chat silent", async () => {
+  it("prompts again with the button right away and still queues the re-check", async () => {
     await getProcessor()(createMockPostbackJob(tap));
 
-    expect(mockSendDirectMessage).toHaveBeenCalledWith(
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledTimes(1);
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledWith(
       META_AUTH,
       "ig_456",
       "commenter_999",
-      "Dame unos segundos que lo verifico"
+      expect.stringContaining("follow 起来哦"),
+      expect.any(String),
+      "followcheck:auto_789"
     );
-    // The re-check is still what decides; the acknowledgement only fills the wait.
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "process-postback",
       expect.objectContaining({ followRecheckAttempt: 1 }),
@@ -2034,41 +2036,40 @@ describe("DM Worker — follow re-check acknowledgement", () => {
     );
   });
 
-  it("acknowledges a burst of taps only once", async () => {
-    mockRedisSet.mockResolvedValueOnce("OK").mockResolvedValueOnce(null);
-
+  it("answers a burst of taps only once", async () => {
     await getProcessor()(createMockPostbackJob(tap));
+    mockRedisSet.mockResolvedValue(null);
     await getProcessor()(createMockPostbackJob(tap));
 
-    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledTimes(1);
   });
 
-  it("does not acknowledge again on the re-check passes", async () => {
+  it("does not prompt on the middle re-check", async () => {
     await getProcessor()(
       createMockPostbackJob({ ...tap, followRecheck: true, followRecheckAttempt: 1 })
     );
-
-    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
   });
 
-  it("still re-checks when the acknowledgement cannot be sent", async () => {
-    mockSendDirectMessage.mockRejectedValueOnce(new Error("boom"));
-
-    await expect(getProcessor()(createMockPostbackJob(tap))).resolves.toBeUndefined();
-    expect(mockQueueAdd).toHaveBeenCalledWith(
-      "process-postback",
-      expect.objectContaining({ followRecheckAttempt: 1 }),
-      expect.anything()
+  it("does not repeat the prompt on the last re-check once it went out", async () => {
+    mockRedisGet.mockResolvedValue("1");
+    await getProcessor()(
+      createMockPostbackJob({ ...tap, followRecheck: true, followRecheckAttempt: 2 })
     );
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
   });
 
-  it("sends nothing extra when no acknowledgement message is configured", async () => {
-    delete process.env.FOLLOW_RECHECK_ACK_MESSAGE;
+  it("prompts on the last re-check when the instant one failed", async () => {
+    await getProcessor()(
+      createMockPostbackJob({ ...tap, followRecheck: true, followRecheckAttempt: 2 })
+    );
+    expect(mockSendDirectMessageWithButton).toHaveBeenCalledTimes(1);
+  });
 
-    await getProcessor()(createMockPostbackJob(tap));
-
-    expect(mockSendDirectMessage).not.toHaveBeenCalled();
-    expect(mockRedisSet).not.toHaveBeenCalled();
+  it("still re-checks when the prompt cannot be sent", async () => {
+    mockSendDirectMessageWithButton.mockRejectedValueOnce(new Error("boom"));
+    await expect(getProcessor()(createMockPostbackJob(tap))).resolves.toBeUndefined();
+    expect(mockQueueAdd).toHaveBeenCalled();
   });
 });
 
